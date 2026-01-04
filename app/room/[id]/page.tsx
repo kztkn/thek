@@ -13,7 +13,14 @@ const supabase = createClient(
 export default function GameRoom() {
   const { id: roomId } = useParams();
   const router = useRouter();
-  const CARD_LEN = 3;
+  const CARD_LEN = 13;
+  const getCardDisplay = (num: number) => {
+    if (num === 1) return <span className="text-red-500">A</span>;
+    if (num === 11) return <span className="text-green-500">J</span>;
+    if (num === 12) return <span className="text-pink-500">Q</span>;
+    if (num === 13) return <span className="text-blue-500">K</span>;
+    return num.toString();
+  };
 
   // --- 状態管理 ---
   const [myId, setMyId] = useState<string>("");
@@ -26,6 +33,10 @@ export default function GameRoom() {
   const [myScore, setMyScore] = useState(0);
   const [myName, setMyName] = useState<string>("");
   const [isNameSet, setIsNameSet] = useState(false);
+  const [showRules, setShowRules] = useState(false);
+  const [carryOver, setCarryOver] = useState(0);
+  // コンポーネント内の状態管理（State）に追加
+  const [lastDiscardMap, setLastDiscardMap] = useState<Record<string, number>>({});
 
   useEffect(() => {
     let id = localStorage.getItem("game_user_id");
@@ -81,8 +92,33 @@ export default function GameRoom() {
       // ユーザーの入退室監視
       .on("presence", { event: "sync" }, () => {
         const state = channel.presenceState();
-        console.log("現在の接続ユーザー一覧:", state);
         setUsers({ ...state });
+
+        const allPresences: any[] = Object.values(state).flat();
+        if (allPresences.length > 0) {
+          // 最新の online_at を持っている人の carry_over を採用するのが最も安全
+          const latest = allPresences.reduce((prev, current) =>
+            (prev.online_at > current.online_at) ? prev : current
+          );
+          if (latest.carry_over !== undefined) {
+            setCarryOver(latest.carry_over);
+          }
+          // ★ 4の効果：discard_map が存在し、かつ中身がある場合
+          if (latest.discard_map && Object.keys(latest.discard_map).length > 0) {
+            const myDiscardedCard = latest.discard_map[myId];
+            if (myDiscardedCard) {
+              setUsedCards((prev) => {
+                if (!prev.includes(myDiscardedCard)) {
+                  return [...prev, myDiscardedCard];
+
+                }
+                return prev;
+              });
+              // 演出用に保存
+              setLastDiscardMap(latest.discard_map);
+            }
+          }
+        }
         // 一番古いユーザーをマスターとする
         const userIds = Object.keys(state).sort();
         if (userIds.length > 0) {
@@ -180,33 +216,115 @@ export default function GameRoom() {
   const submittedCount = Object.keys(submittedCards).length;
   const isAllOut = userCount > 0 && submittedCount >= userCount;
 
-  // 勝敗判定ロジック
   const getResults = () => {
     if (!isAllOut) return null;
-    const entries = Object.entries(submittedCards);
-    const maxVal = Math.max(...entries.map(([_, card]) => card));
-    const winners = entries.filter(([_, card]) => card === maxVal).map(([uid]) => uid);
-    return { maxVal, winners };
+    // 引数 moves として submittedCards を渡す
+    const { winners, winningCard, hasFour, isDraw } = calculateWinner(submittedCards);
+    return {
+      winners,
+      winningCard,
+      hasFour,
+      isDraw
+    };
+  };
+
+  const calculateWinner = (moves: Record<string, number>) => {
+    const cardValues = Object.values(moves);
+    const uids = Object.keys(moves);
+
+    // 1. 特殊カードの存在チェック
+    const hasOne = cardValues.includes(1);
+    const hasHigh = cardValues.some(v => v >= 11);
+    const hasMiddle = cardValues.some(v => v >= 2 && v <= 10);
+    const hasNine = cardValues.includes(9);
+    const hasEight = cardValues.includes(8);
+    const hasFour = cardValues.includes(4);
+
+    // 2. 勝敗ロジックの分岐
+    let winningCard: number;
+
+    if (hasOne && hasHigh && !hasMiddle) {
+      // 【ルール1】下剋上
+      winningCard = 1;
+    } else if (hasNine) {
+      // 【ルール2】2番目が勝ち
+      const sorted = [...new Set(cardValues)].sort((a, b) => b - a);
+      winningCard = sorted[1] || sorted[0]; // 2番目がなければ1番目
+    } else {
+      // 通常ルール
+      winningCard = Math.max(...cardValues);
+    }
+
+    const winnerIds = uids.filter(uid => moves[uid] === winningCard);
+    //  勝者が2人以上いたら引き分けフラグを立てる or 8がいる場合
+    const isDraw = winnerIds.length > 1 || hasEight;
+
+    // 3. 特殊効果のフラグを返す（4や8の処理用）
+    return {
+      winners: isDraw ? [] : winnerIds,
+      winningCard,
+      hasFour,
+      isDraw
+    };
   };
 
   const results = getResults();
   const isGameFinished = usedCards.length >= CARD_LEN && isAllOut;
 
   useEffect(() => {
-    // 全員がカードを出し終え、かつ自分が勝者に含まれている場合のみ加算
-    if (isAllOut && results?.winners.includes(myId)) {
-      const newScore = myScore + 1;
-      setMyScore(newScore);
+    if (!isAllOut || !results) return;
 
-      // ★自分の最新スコアを全員に通知（Presenceの更新）
-      const channel = supabase.channel(`room-${roomId}`);
-      channel.track({
-        online_at: new Date().toISOString(),
-        display_name: myName,
-        current_score: newScore
+    // 1. デスカード(4)が出た場合、マスターが代表して破棄カードを決定
+    let currentDiscardMap: Record<string, number> = {};
+    if (results.hasFour && isMaster) {
+      Object.keys(users).forEach((uid) => {
+        const currentUsed = [...usedCards, ...Object.values(submittedCards)];
+        const available = Array.from({ length: CARD_LEN }, (_, i) => i + 1)
+          .filter(num => !currentUsed.includes(num));
+
+        if (available.length > 0) {
+          const randomIndex = Math.floor(Math.random() * available.length);
+          currentDiscardMap[uid] = available[randomIndex];
+        }
       });
     }
-  }, [isAllOut]); // オープンした瞬間（isAllOutがtrueになった時）に1回だけ実行
+
+    // --- 2. スコア計算とPresence更新 ---
+    // A. 引き分け（または8が出た）場合
+    if (results.isDraw) {
+      if (isMaster) {
+        // スコアは変えず、持ち越しを+1して通知（4のマップもあれば含める）
+        updatePresence(myScore, carryOver + 1, currentDiscardMap);
+      }
+    } else if (results.winners.length === 1) {
+      const winnerId = results.winners[0];
+      if (winnerId === myId) {
+        const pointToGet = 1 + carryOver;
+        const newScore = myScore + pointToGet;
+        setMyScore(newScore);
+        updatePresence(newScore, 0, currentDiscardMap);
+      }
+      // 自分が勝者ではなく、マスターかつ4が出ている場合
+      // (勝者がPresenceを更新するが、4の破棄マップを確実に送るためにマスターがバックアップ)
+      else if (isMaster && results.hasFour) {
+        updatePresence(myScore, carryOver, currentDiscardMap);
+      }
+    }
+
+  }, [isAllOut]);
+
+  // Presenceと持ち越し分を一気に更新するヘルパー関数
+  const updatePresence = async (newScore: number, newCarryOver: number, discardMap: Record<string, number>) => {
+    const channel = supabase.channel(`room-${roomId}`);
+    await channel.track({
+      online_at: new Date().toISOString(),
+      display_name: myName,
+      current_score: newScore,
+      carry_over: newCarryOver, // ★ 持ち越し分を共有データに乗せる
+      discard_map: discardMap
+    });
+    setCarryOver(newCarryOver); // 自分のローカルStateも更新
+  };
 
   // 最終結果が出た瞬間にクラッカーを飛ばす
   useEffect(() => {
@@ -354,6 +472,16 @@ export default function GameRoom() {
       <header className="mb-8">
         <h1 className="text-2xl font-bold text-gray-400">ROOM: {roomId}</h1>
         <div className="flex justify-center gap-12 mt-4">
+          {carryOver > 0 && (
+            <div className="flex flex-col items-center animate-bounce">
+              <div className="bg-red-600 text-white text-xs font-black px-3 py-1 rounded-full uppercase tracking-widest shadow-lg">
+                High Stakes
+              </div>
+              <div className="text-4xl font-black text-red-600">
+                {1 + carryOver} <span className="text-lg">PTS</span>
+              </div>
+            </div>
+          )}
           {/* スコア表示 */}
           <div className="bg-white px-6 py-2 rounded-2xl shadow-sm border border-gray-100">
             <p className="text-xs text-gray-400 font-bold uppercase">Your Score</p>
@@ -379,7 +507,9 @@ export default function GameRoom() {
           <h2 className="text-3xl font-black">カードを選んでください</h2>
           <div className="grid grid-cols-4 md:grid-cols-7 gap-3">
             {Array.from({ length: CARD_LEN }, (_, i) => i + 1).map((num) => {
+              // 数字を表示用の文字に変換するヘルパー
               const isUsed = usedCards.includes(num);
+              const isSelected = myCard === num;
               if (isUsed) {
                 return <div key={num} className="h-20 border-2 border-dashed border-gray-100" />;
               }
@@ -389,12 +519,9 @@ export default function GameRoom() {
                   onClick={() => submitCard(num)}
                   disabled={myCard !== null}
                   className={`h-20 flex items-center justify-center border-4 rounded-xl text-2xl font-black transition-all
-                  ${myCard === num
-                      ? "bg-blue-600 border-blue-800 text-white scale-95"
-                      : "bg-white border-gray-200 hover:border-blue-400 text-gray-700"
-                    } `}
-                >
-                  {num}
+                  ${isSelected ? "bg-blue-600 text-white border-blue-600 scale-110 shadow-lg" : ""}
+                  ${isUsed ? "bg-gray-200 text-gray-400 border-gray-200 cursor-not-allowed" : "bg-white border-gray-300 hover:border-blue-500 hover:text-blue-500"}`}>
+                  {getCardDisplay(num)}
                 </button>
               );
             }
@@ -407,58 +534,108 @@ export default function GameRoom() {
       {/* オープンフェーズ */}
       {isAllOut && results && (
         <div className="space-y-10 animate-in zoom-in duration-300">
+
           {/* 勝敗メッセージ */}
           <div className="py-4">
-            {results.winners.includes(myId) ? (
+            {/* 最優先：isDraw フラグが立っているかチェック */}
+            {results.isDraw ? (
               <div className="space-y-2">
-                <h2 className="text-7xl font-black text-yellow-500 drop-shadow-lg animate-bounce">YOU WIN! 🏆</h2>
-                {results.winners.length > 1 && <p className="text-yellow-600 font-bold">（引き分け勝利！）</p>}
+                <h2 className="text-6xl font-black text-red-500 drop-shadow-lg animate-pulse">
+                  {Object.values(submittedCards).includes(8) ? "8切り!!" : "DRAW"}
+                </h2>
               </div>
-            ) : (
-              <h2 className="text-6xl font-black text-gray-400 italic">LOSE...</h2>
-            )}
+            ) : results.winners.includes(myId) && results.winners.length == 1 ? (
+              <div className="space-y-2">
+                <h2 className="text-6xl font-black text-yellow-500 drop-shadow-lg animate-bounce">YOU WIN! 🏆</h2>
+              </div>
+            ) : (<h2 className="text-6xl font-black text-gray-400 italic">LOSE...</h2>)
+            }
           </div>
+
+          {results.hasFour && (
+            <div className="mt-4 p-4 bg-black text-white rounded-xl animate-pulse shadow-[0_0_20px_rgba(220,38,38,0.5)]">
+              <h3 className="text-xl font-bold text-red-500">💀 DEATH CARD ACTIVATED 💀</h3>
+              <p className="text-sm opacity-80">4が出たので全員の手札から1枚が焼失した...</p>
+              {lastDiscardMap[myId] && (
+                <p className="text-lg font-bold mt-2">
+                  あなたは <span className="text-red-500 text-2xl">{getCardDisplay(lastDiscardMap[myId])}</span> を失った！
+                </p>
+              )}
+            </div>
+          )}
 
           <div className="flex flex-wrap gap-6 justify-center">
-            {Object.entries(submittedCards).map(([uid, card]) => {
-              // Presence(users) からそのIDの名前を探す。なければ ID を表示
-              const displayName = users[uid]?.[0]?.display_name || "Guest";
-              const isMe = uid === myId;
-              const isWinner = results.winners.includes(uid);
+            {Object.entries(submittedCards)
+              .sort(([idA], [idB]) => {
+                if (idA === myId) return -1; // 自分が A なら前へ
+                if (idB === myId) return 1;  // 自分が B なら後ろへ
+                return idA.localeCompare(idB); // それ以外はID順
+              })
+              .map(([uid, card]) => {
+                const displayName = users[uid]?.[0]?.display_name || "Guest";
+                const isMe = uid === myId;
+                const isWinner = results.winners.includes(uid);
 
-              return (
-                <div
-                  key={uid}
-                  className={`w-32 h-48 rounded-2xl shadow-2xl flex flex-col items-center justify-center relative transition-all duration-500 ${isWinner
-                    ? "bg-white border-[10px] border-yellow-400 scale-110 z-10"
-                    : "bg-gray-100 border-4 border-gray-300 opacity-60"
-                    }`}
-                >
-                  {isWinner && (
-                    <span className="absolute -top-8 text-4xl">👑</span>
-                  )}
-                  <span className={`absolute top-2 px-2 py-0.5 rounded text-[10px] font-bold truncate max-w-[90%] ${isMe ? "bg-blue-100 text-blue-600" : "text-gray-400"
-                    }`}>
-                    {isMe ? `${displayName} (YOU)` : displayName}
-                  </span>
-                  <span className={`text-6xl font-black ${isWinner ? "text-black" : "text-gray-400"}`}>
-                    {card}
-                  </span>
-                </div>
-              );
-            })}
+                return (
+                  <div
+                    key={uid}
+                    className={`w-32 h-48 rounded-2xl shadow-2xl flex flex-col items-center justify-center relative transition-all duration-500 ${isWinner && !results.isDraw
+                      ? "bg-white border-[10px] border-yellow-400 scale-110 z-10"
+                      : "bg-gray-100 border-4 border-gray-300 opacity-60"
+                      }`}
+                  >
+                    {isWinner && !results.isDraw && (
+                      <span className="absolute -top-8 text-4xl">👑</span>
+                    )}
+                    <span className={`absolute top-2 px-2 py-0.5 rounded text-[10px] font-bold truncate max-w-[90%] ${isMe ? "bg-blue-100 text-blue-600" : "text-gray-400"
+                      }`}>
+                      {isMe ? `${displayName} (YOU)` : displayName}
+                    </span>
+                    <span className={`text-6xl font-black ${isWinner ? "text-black" : "text-gray-400"}`}>
+                      {getCardDisplay(card)}
+                    </span>
+                  </div>
+                );
+              })}
           </div>
-
-          {isMaster && (
-            <button
-              onClick={handleReset}
-              className="bg-black text-white px-10 py-3 rounded-full font-bold hover:bg-gray-800 transition"
-            >
-              次のラウンドへ
-            </button>
-          )}
         </div>
-      )}
-    </div>
+      )
+      }
+
+
+
+      {/* フッター（ボタン）エリア：ここを「予約席」にする */}
+      <footer className="h-24 flex items-center justify-center shrink-0">
+        {isAllOut && isMaster ? (
+          <button
+            onClick={handleReset}
+            className="bg-black text-white px-10 py-3 rounded-full font-bold hover:bg-gray-800 transition shadow-xl"
+          >
+            次のラウンドへ
+          </button>
+        ) : (
+          // ボタンがない時も同じ高さの空要素を置いておく
+          <div className="h-[52px]" />
+        )}
+      </footer>
+
+      <div className="mb-6">
+        <button
+          onClick={() => setShowRules(!showRules)}
+          className="text-sm font-bold text-blue-500 flex items-center gap-1 mx-auto"
+        >
+          {showRules ? "▲ ルールを閉じる" : "▼ 特殊ルールを確認する"}
+        </button>
+
+        {showRules && (
+          <div className="mt-4 p-4 bg-blue-50 rounded-2xl text-left text-sm space-y-2 border border-blue-100 animate-in fade-in slide-in-from-top-2">
+            <p>🔴 <strong>(A):</strong> J,Q,Kがいる時、2〜10がいなければ勝利</p>
+            <p>💀 <strong>(4):</strong> 全員ランダムで1枚カードを失う</p>
+            <p>♾️ <strong>(8):</strong> この回の結果はすべて無効となり次のラウンドの勝者にポイントは持ち越される</p>
+            <p>🟡 <strong>(9):</strong> 2番目に強いカードが勝利</p>
+          </div>
+        )}
+      </div>
+    </div >
   );
 }
