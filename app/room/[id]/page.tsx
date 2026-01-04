@@ -11,12 +11,12 @@ const supabase = createClient(
 );
 
 export default function GameRoom() {
-
-  const [myId, setMyId] = useState<string>("");
   const { id: roomId } = useParams();
   const router = useRouter();
   const CARD_LEN = 3;
+
   // --- 状態管理 ---
+  const [myId, setMyId] = useState<string>("");
   const [roomStatus, setRoomStatus] = useState<"waiting" | "playing">("waiting");
   const [users, setUsers] = useState<any>({});
   const [isMaster, setIsMaster] = useState(false);
@@ -28,19 +28,16 @@ export default function GameRoom() {
   const [isNameSet, setIsNameSet] = useState(false);
 
   useEffect(() => {
-    // LocalStorage から取得、なければ新規作成
-    let savedId = localStorage.getItem("game_user_id");
-    if (!savedId) {
-      savedId = "user-" + Math.random().toString(36).substr(2, 9);
-      localStorage.setItem("game_user_id", savedId);
+    let id = localStorage.getItem("game_user_id");
+    if (!id) {
+      id = "user-" + Math.random().toString(36).substr(2, 9);
+      localStorage.setItem("game_user_id", id);
     }
-    setMyId(savedId);
+    setMyId(id);
   }, []);
-  if (!myId) return <div>Loading...</div>;
-
 
   useEffect(() => {
-    if (!roomId) return;
+    if (!roomId || !myId) return;
 
     // 1. ルームの初期状態を取得
     const fetchRoomAndMoves = async () => {
@@ -135,6 +132,7 @@ export default function GameRoom() {
     };
   }, [roomId, router, myId, isNameSet]);
 
+
   // --- アクション ---
 
   // ゲーム開始（マスターのみ）
@@ -194,7 +192,6 @@ export default function GameRoom() {
   const results = getResults();
   const isGameFinished = usedCards.length >= CARD_LEN && isAllOut;
 
-
   useEffect(() => {
     // 全員がカードを出し終え、かつ自分が勝者に含まれている場合のみ加算
     if (isAllOut && results?.winners.includes(myId)) {
@@ -243,7 +240,12 @@ export default function GameRoom() {
     }
   }, [isGameFinished]);
 
+
   // --- レンダリング ---
+  if (!myId) {
+    return <div className="flex items-center justify-center min-h-screen">Loading...</div>;
+  }
+
   // 0. 名前入力画面
   if (!isNameSet) {
     return (
